@@ -93,6 +93,63 @@ pub fn draw<W: Write>(out: &mut W, f: &Frame) -> io::Result<()> {
     out.flush()
 }
 
+const HELP: &[(&str, &str)] = &[
+    ("j / k  ↓ ↑", "move down / up"),
+    ("J / K", "next / previous sibling"),
+    ("h / l  ← →", "collapse-or-parent / expand-or-child"),
+    ("H", "jump to parent"),
+    ("space", "toggle fold"),
+    ("c / C", "collapse (deep with C)"),
+    ("e / E", "expand (deep with E)"),
+    ("g g / G", "jump to top / bottom"),
+    ("ctrl-d / ctrl-u", "half page down / up"),
+    ("ctrl-f / ctrl-b", "full page down / up"),
+    ("z t / z z / z b", "scroll focus to top / center / bottom"),
+    ("/ ?", "search forward / backward"),
+    ("n / N", "next / previous match"),
+    ("* / #", "search the focused name forward / backward"),
+    ("m", "toggle raw (verbatim) view"),
+    ("F1", "this help"),
+    ("q", "quit"),
+];
+
+pub fn draw_help<W: Write>(out: &mut W, width: u16, height: u16) -> io::Result<()> {
+    queue!(out, ResetColor, MoveTo(0, 0), Clear(ClearType::All))?;
+    let mut y = 0u16;
+    let mut line = |out: &mut W, text: &str, style: Style| -> io::Result<()> {
+        if y < height {
+            let (text, _) = fit(text, width as usize);
+            apply(out, style, None)?;
+            queue!(
+                out,
+                MoveTo(0, y),
+                Print(text),
+                Clear(ClearType::UntilNewLine)
+            )?;
+            y += 1;
+        }
+        Ok(())
+    };
+
+    line(out, "  vless — keys", theme::COMPONENT)?;
+    line(out, "", Style::PLAIN)?;
+    for (keys, desc) in HELP {
+        line(out, &format!("  {keys:<18}{desc}"), Style::PLAIN)?;
+    }
+    line(out, "", Style::PLAIN)?;
+    line(out, "  press any key to return", theme::ELLIPSIS)?;
+
+    for blank in y..height {
+        queue!(
+            out,
+            MoveTo(0, blank),
+            ResetColor,
+            Clear(ClearType::UntilNewLine)
+        )?;
+    }
+    out.flush()
+}
+
 fn draw_status<W: Write>(out: &mut W, f: &Frame) -> io::Result<()> {
     let y = f.height.saturating_sub(1);
     let (text, _) = fit(f.status, f.width as usize);

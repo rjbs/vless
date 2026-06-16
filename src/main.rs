@@ -1,4 +1,5 @@
 mod app;
+mod enrich;
 mod model;
 mod parse;
 mod search;

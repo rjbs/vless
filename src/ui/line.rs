@@ -2,6 +2,7 @@
 //! lands on screen. The renderer handles indentation, truncation, and the
 //! focus highlight; this module decides *what* text and color each row carries.
 
+use crate::enrich;
 use crate::model::{Content, Flat};
 use crate::ui::theme::{self, Style};
 
@@ -72,7 +73,10 @@ pub fn row_spans(flat: &Flat, idx: usize, raw: bool) -> Vec<Span> {
                     }
                 }
                 spans.push(Span::new(": ", theme::PUNCT));
-                spans.push(Span::new(value_preview(&line.value), theme::VALUE));
+                spans.push(Span::new(
+                    enrich::value_display(&line.name, &line.params, &line.value),
+                    theme::VALUE,
+                ));
             }
         }
 
@@ -103,28 +107,6 @@ fn direct_child_count(flat: &Flat, idx: usize) -> usize {
         cur = flat.rows[i].next_sibling;
     }
     count
-}
-
-/// Decode the value's backslash escapes and flatten any embedded line breaks to
-/// spaces, so a multi-line `NOTE` previews as one tidy line.
-fn value_preview(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('n') | Some('N') => out.push(' '),
-                Some('\\') => out.push('\\'),
-                Some(',') => out.push(','),
-                Some(';') => out.push(';'),
-                Some(other) => out.push(other),
-                None => {}
-            },
-            '\r' | '\n' | '\t' => out.push(' '),
-            _ => out.push(c),
-        }
-    }
-    out.trim().to_string()
 }
 
 #[cfg(test)]

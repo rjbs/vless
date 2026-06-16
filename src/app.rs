@@ -30,6 +30,7 @@ pub struct App {
     message: String,
     pending: Option<char>,
     scrolloff: usize,
+    help: bool,
     quit: bool,
 }
 
@@ -62,6 +63,7 @@ impl App {
             message: String::new(),
             pending: None,
             scrolloff: 3,
+            help: false,
             quit: false,
         };
         app.recompute_visible();
@@ -99,6 +101,9 @@ impl App {
     }
 
     fn draw<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        if self.help {
+            return render::draw_help(out, self.width, self.height);
+        }
         let top_pos = self.pos_of(self.top_row);
         let end = (top_pos + self.content_height()).min(self.visible.len());
         let window = &self.visible[top_pos..end];
@@ -197,6 +202,11 @@ impl App {
             self.input_key(key);
             return;
         }
+        // Any key dismisses the help overlay.
+        if self.help {
+            self.help = false;
+            return;
+        }
         self.message.clear();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let pending = self.pending.take();
@@ -259,6 +269,8 @@ impl App {
                 self.raw = !self.raw;
                 self.recompute_matches();
             }
+
+            (_, KeyCode::F(1)) => self.help = true,
 
             _ => {}
         }
