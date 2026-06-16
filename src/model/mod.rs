@@ -1,3 +1,3 @@
 pub mod flat;
 
-pub use flat::{Content, Flat, Row, flatten};
+pub use flat::{Content, Flat, flatten};

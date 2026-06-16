@@ -1,0 +1,414 @@
+//! Application state and the input/render loop.
+//!
+//! Focus and the viewport top are both tracked as *row indices* (into the flat
+//! model), not screen positions, so they survive collapse/expand. Their screen
+//! positions are recovered by binary-searching the cached `visible` list, which
+//! is rebuilt whenever collapse state changes.
+
+use std::io::{self, Write};
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::model::Flat;
+use crate::parse::Format;
+use crate::ui::render::{self, Frame};
+
+pub struct App {
+    flat: Flat,
+    format: Format,
+    visible: Vec<usize>,
+    focus_row: usize,
+    top_row: usize,
+    width: u16,
+    height: u16,
+    raw: bool,
+    matches: Vec<usize>,
+    message: String,
+    pending: Option<char>,
+    scrolloff: usize,
+    quit: bool,
+}
+
+impl App {
+    pub fn new(flat: Flat, format: Format, width: u16, height: u16) -> App {
+        let mut app = App {
+            flat,
+            format,
+            visible: Vec::new(),
+            focus_row: 0,
+            top_row: 0,
+            width,
+            height,
+            raw: false,
+            matches: Vec::new(),
+            message: String::new(),
+            pending: None,
+            scrolloff: 3,
+            quit: false,
+        };
+        app.recompute_visible();
+        app
+    }
+
+    pub fn set_raw(&mut self, raw: bool) {
+        self.raw = raw;
+    }
+
+    pub fn run<W: Write>(mut self, out: &mut W) -> io::Result<()> {
+        loop {
+            self.draw(out)?;
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
+                Event::Resize(w, h) => {
+                    self.width = w;
+                    self.height = h;
+                    self.ensure_visible();
+                }
+                _ => {}
+            }
+            if self.quit {
+                return Ok(());
+            }
+        }
+    }
+
+    fn content_height(&self) -> usize {
+        self.height.saturating_sub(1) as usize
+    }
+
+    fn pos_of(&self, row: usize) -> usize {
+        self.visible.binary_search(&row).unwrap_or(0)
+    }
+
+    fn draw<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let top_pos = self.pos_of(self.top_row);
+        let end = (top_pos + self.content_height()).min(self.visible.len());
+        let window = &self.visible[top_pos..end];
+        let frame = Frame {
+            flat: &self.flat,
+            window,
+            focus_row: self.focus_row,
+            width: self.width,
+            height: self.height,
+            raw: self.raw,
+            status: &self.status_line(),
+            matches: &self.matches,
+        };
+        render::draw(out, &frame)
+    }
+
+    fn status_line(&self) -> String {
+        if !self.message.is_empty() {
+            return self.message.clone();
+        }
+        let fmt = match self.format {
+            Format::ICalendar => "iCalendar",
+            Format::VCard => "vCard",
+            Format::Unknown => "?",
+        };
+        let pos = self.pos_of(self.focus_row) + 1;
+        let total = self.visible.len();
+        let raw = if self.raw { "  RAW" } else { "" };
+        format!("vless  {fmt}  {pos}/{total}{raw}  —  q quit  hjkl move  space fold  m raw  ? help")
+    }
+
+    // --- collapse-aware bookkeeping ------------------------------------------
+
+    fn recompute_visible(&mut self) {
+        self.visible = self.flat.visible();
+        if self.visible.is_empty() {
+            self.focus_row = 0;
+            self.top_row = 0;
+            return;
+        }
+        if self.visible.binary_search(&self.focus_row).is_err() {
+            self.focus_row = self.nearest_visible_ancestor(self.focus_row);
+        }
+        if self.visible.binary_search(&self.top_row).is_err() {
+            self.top_row = self.visible[0];
+        }
+        self.ensure_visible();
+    }
+
+    /// The first ancestor of `row` that is currently visible. A row only becomes
+    /// hidden because an ancestor collapsed, so such an ancestor always exists.
+    fn nearest_visible_ancestor(&self, row: usize) -> usize {
+        let mut cur = row;
+        while self.visible.binary_search(&cur).is_err() {
+            cur = self.flat.rows[cur]
+                .parent
+                .expect("hidden row must have a parent");
+        }
+        cur
+    }
+
+    /// Scroll the viewport just enough to keep the focused row on screen, with a
+    /// scrolloff margin.
+    fn ensure_visible(&mut self) {
+        let ch = self.content_height();
+        if ch == 0 || self.visible.is_empty() {
+            return;
+        }
+        let fpos = self.pos_of(self.focus_row);
+        let mut tpos = self.pos_of(self.top_row);
+        let so = self.scrolloff.min(ch.saturating_sub(1) / 2);
+
+        if fpos < tpos + so {
+            tpos = fpos.saturating_sub(so);
+        }
+        let bottom = tpos + ch.saturating_sub(1);
+        if fpos + so > bottom {
+            tpos = (fpos + so + 1).saturating_sub(ch);
+        }
+        let max_top = self.visible.len().saturating_sub(ch);
+        tpos = tpos.min(max_top);
+        self.top_row = self.visible[tpos];
+    }
+
+    fn set_top_pos(&mut self, tpos: usize) {
+        let max_top = self.visible.len().saturating_sub(self.content_height());
+        self.top_row = self.visible[tpos.min(max_top)];
+    }
+
+    // --- input ---------------------------------------------------------------
+
+    fn on_key(&mut self, key: KeyEvent) {
+        self.message.clear();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let pending = self.pending.take();
+
+        match (pending, key.code) {
+            (Some('g'), KeyCode::Char('g')) => self.focus_first(),
+            (Some('z'), KeyCode::Char('t')) => self.reposition(Reposition::Top),
+            (Some('z'), KeyCode::Char('z')) => self.reposition(Reposition::Center),
+            (Some('z'), KeyCode::Char('b')) => self.reposition(Reposition::Bottom),
+
+            (_, KeyCode::Char('g')) => self.pending = Some('g'),
+            (_, KeyCode::Char('z')) => self.pending = Some('z'),
+
+            (_, KeyCode::Char('q')) | (_, KeyCode::Esc) => self.quit = true,
+            (_, KeyCode::Char('c')) if ctrl => self.quit = true,
+
+            (_, KeyCode::Char('j')) | (_, KeyCode::Down) => self.move_focus_down(1),
+            (_, KeyCode::Char('n')) if ctrl => self.move_focus_down(1),
+            (_, KeyCode::Char('k')) | (_, KeyCode::Up) => self.move_focus_up(1),
+            (_, KeyCode::Char('p')) if ctrl => self.move_focus_up(1),
+
+            (_, KeyCode::Char('J')) => self.move_to_sibling(true),
+            (_, KeyCode::Char('K')) => self.move_to_sibling(false),
+
+            (_, KeyCode::Char('G')) => self.focus_last(),
+            (_, KeyCode::Char('d')) if ctrl => self.move_focus_down(self.content_height() / 2),
+            (_, KeyCode::Char('u')) if ctrl => self.move_focus_up(self.content_height() / 2),
+            (_, KeyCode::Char('f')) if ctrl => self.move_focus_down(self.content_height()),
+            (_, KeyCode::Char('b')) if ctrl => self.move_focus_up(self.content_height()),
+            (_, KeyCode::PageDown) => self.move_focus_down(self.content_height()),
+            (_, KeyCode::PageUp) => self.move_focus_up(self.content_height()),
+
+            (_, KeyCode::Char('l')) | (_, KeyCode::Right) => self.expand_or_descend(),
+            (_, KeyCode::Char('h')) | (_, KeyCode::Left) => self.collapse_or_ascend(),
+            (_, KeyCode::Char('H')) => self.move_to_parent(),
+            (_, KeyCode::Char(' ')) => self.toggle_collapsed(),
+
+            (_, KeyCode::Char('c')) => self.set_collapsed(true, false),
+            (_, KeyCode::Char('C')) => self.set_collapsed(true, true),
+            (_, KeyCode::Char('e')) => self.set_collapsed(false, false),
+            (_, KeyCode::Char('E')) => self.set_collapsed(false, true),
+
+            (_, KeyCode::Char('m')) => {
+                self.raw = !self.raw;
+            }
+
+            _ => {}
+        }
+    }
+
+    // --- movement ------------------------------------------------------------
+
+    fn move_focus_down(&mut self, n: usize) {
+        for _ in 0..n.max(1) {
+            match self.flat.next_visible(self.focus_row) {
+                Some(next) => self.focus_row = next,
+                None => break,
+            }
+        }
+        self.ensure_visible();
+    }
+
+    fn move_focus_up(&mut self, n: usize) {
+        for _ in 0..n.max(1) {
+            match self.flat.prev_visible(self.focus_row) {
+                Some(prev) => self.focus_row = prev,
+                None => break,
+            }
+        }
+        self.ensure_visible();
+    }
+
+    fn focus_first(&mut self) {
+        if let Some(&first) = self.visible.first() {
+            self.focus_row = first;
+            self.ensure_visible();
+        }
+    }
+
+    fn focus_last(&mut self) {
+        if let Some(&last) = self.visible.last() {
+            self.focus_row = last;
+            self.ensure_visible();
+        }
+    }
+
+    fn move_to_sibling(&mut self, forward: bool) {
+        let row = &self.flat.rows[self.focus_row];
+        let target = if forward {
+            row.next_sibling
+        } else {
+            row.prev_sibling
+        };
+        if let Some(t) = target {
+            self.focus_row = t;
+            self.ensure_visible();
+        }
+    }
+
+    fn move_to_parent(&mut self) {
+        if let Some(p) = self.flat.rows[self.focus_row].parent {
+            self.focus_row = p;
+            self.ensure_visible();
+        }
+    }
+
+    fn expand_or_descend(&mut self) {
+        let row = &self.flat.rows[self.focus_row];
+        if row.expandable && row.collapsed {
+            self.flat.rows[self.focus_row].collapsed = false;
+            self.recompute_visible();
+        } else if let Some(child) = row.first_child {
+            self.focus_row = child;
+            self.ensure_visible();
+        }
+    }
+
+    fn collapse_or_ascend(&mut self) {
+        let row = &self.flat.rows[self.focus_row];
+        if row.expandable && !row.collapsed {
+            self.flat.rows[self.focus_row].collapsed = true;
+            self.recompute_visible();
+        } else {
+            self.move_to_parent();
+        }
+    }
+
+    fn toggle_collapsed(&mut self) {
+        let row = &mut self.flat.rows[self.focus_row];
+        if row.expandable {
+            row.collapsed = !row.collapsed;
+            self.recompute_visible();
+        }
+    }
+
+    fn set_collapsed(&mut self, collapsed: bool, deep: bool) {
+        if deep {
+            self.flat.set_collapsed_deep(self.focus_row, collapsed);
+        } else if self.flat.rows[self.focus_row].expandable {
+            self.flat.rows[self.focus_row].collapsed = collapsed;
+        }
+        self.recompute_visible();
+    }
+
+    fn reposition(&mut self, where_: Reposition) {
+        let ch = self.content_height();
+        let fpos = self.pos_of(self.focus_row);
+        let tpos = match where_ {
+            Reposition::Top => fpos,
+            Reposition::Center => fpos.saturating_sub(ch / 2),
+            Reposition::Bottom => fpos.saturating_sub(ch.saturating_sub(1)),
+        };
+        self.set_top_pos(tpos);
+    }
+}
+
+enum Reposition {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{self, Content};
+    use crate::parse;
+
+    fn app_from(input: &str, height: u16) -> App {
+        let doc = parse::parse(input);
+        App::new(model::flatten(&doc), doc.format, 80, height)
+    }
+
+    fn press(app: &mut App, c: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    fn focus_label(app: &App) -> String {
+        match &app.flat.rows[app.focus_row].content {
+            Content::Component { name } => name.clone(),
+            Content::Property { line } => line.name.clone(),
+            Content::Param { name, .. } => format!("@{name}"),
+        }
+    }
+
+    const ICS: &str = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Lunch\nATTENDEE;CN=Ada:mailto:a@x\nEND:VEVENT\nEND:VCALENDAR\n";
+
+    #[test]
+    fn vertical_movement_walks_visible_rows() {
+        let mut app = app_from(ICS, 40);
+        assert_eq!(focus_label(&app), "VCALENDAR");
+        press(&mut app, 'j');
+        assert_eq!(focus_label(&app), "VEVENT");
+        press(&mut app, 'j');
+        assert_eq!(focus_label(&app), "SUMMARY");
+        press(&mut app, 'k');
+        assert_eq!(focus_label(&app), "VEVENT");
+    }
+
+    #[test]
+    fn g_and_shift_g_jump_to_ends() {
+        let mut app = app_from(ICS, 40);
+        press(&mut app, 'G');
+        assert_eq!(focus_label(&app), "@CN");
+        press(&mut app, 'g');
+        press(&mut app, 'g');
+        assert_eq!(focus_label(&app), "VCALENDAR");
+    }
+
+    #[test]
+    fn collapsing_hides_children_and_keeps_focus_visible() {
+        let mut app = app_from(ICS, 40);
+        let all = app.visible.len();
+        press(&mut app, 'j'); // VEVENT
+        press(&mut app, 'h'); // collapse it
+        assert!(app.flat.rows[app.focus_row].collapsed);
+        assert!(app.visible.len() < all);
+        // Focus stays on the (still visible) VEVENT.
+        assert_eq!(focus_label(&app), "VEVENT");
+        press(&mut app, 'l'); // expand again
+        assert!(!app.flat.rows[app.focus_row].collapsed);
+        assert_eq!(app.visible.len(), all);
+    }
+
+    #[test]
+    fn descending_into_collapsed_parent_relocates_focus() {
+        // Focus a child, collapse its grandparent: focus must climb to a visible
+        // ancestor rather than point at a hidden row.
+        let mut app = app_from(ICS, 40);
+        press(&mut app, 'j'); // VEVENT
+        press(&mut app, 'j'); // SUMMARY
+        assert_eq!(focus_label(&app), "SUMMARY");
+        // Move back up to VEVENT and collapse.
+        press(&mut app, 'k');
+        press(&mut app, ' ');
+        assert!(app.visible.binary_search(&app.focus_row).is_ok());
+        assert_eq!(focus_label(&app), "VEVENT");
+    }
+}

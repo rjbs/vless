@@ -1,0 +1,24 @@
+BEGIN:VCARD
+VERSION:3.0
+FN:Ada Lovelace
+N:Lovelace;Ada;;;
+NICKNAME:Countess
+ORG:Analytical Engine Society;Research
+TITLE:Mathematician
+EMAIL;TYPE=work:ada@example.com
+EMAIL;TYPE=home:ada.byron@example.org
+TEL;TYPE=work,voice:+1-555-0100
+item1.ADR;TYPE=home:;;12 Analytical Way;London;;NW1;United Kingdom
+item1.X-ABLabel:Home
+NOTE:Pioneer of computing. Wrote the first algorithm intended for a machine\,
+  working with Charles Babbage.
+URL:https://example.com/ada
+BDAY:18151210
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+FN:Charles Babbage
+N:Babbage;Charles;;;
+ORG:Analytical Engine Society
+EMAIL;TYPE=work:charles@example.com
+END:VCARD
