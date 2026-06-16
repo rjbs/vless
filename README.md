@@ -61,3 +61,29 @@ and exits — handy in pipelines (`vless x.ics | grep …`).
 cargo build --release
 cargo test
 ```
+
+### Cross-compiling a Linux binary
+
+To ship an `x86_64` Linux binary from another host (e.g. macOS), use
+[`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild), which links
+with Zig and so needs no Docker or Linux toolchain — just Zig and the Rust
+target. It builds with your own `rustc`, so the crate's Rust edition is never a
+problem. Targeting musl yields a fully static binary (this crate is pure Rust),
+which runs on any Linux regardless of its glibc version:
+
+```sh
+brew install zig                 # or see https://ziglang.org/download/
+cargo install cargo-zigbuild
+rustup target add x86_64-unknown-linux-musl
+cargo zigbuild --release --target x86_64-unknown-linux-musl
+# → target/x86_64-unknown-linux-musl/release/vless
+```
+
+Copy the resulting binary to the target host and run it — there is nothing to
+install alongside it. Confirm it's static with
+`file target/x86_64-unknown-linux-musl/release/vless` (look for "statically
+linked").
+
+(`cross` is the Docker-based alternative, but its prebuilt images can ship an
+older Rust than this crate's edition requires; `cargo-zigbuild` sidesteps that
+by using the host toolchain.)
