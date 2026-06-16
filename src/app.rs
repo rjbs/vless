@@ -8,9 +8,11 @@
 use std::io::{self, Write};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use regex::Regex;
 
 use crate::model::Flat;
 use crate::parse::Format;
+use crate::search;
 use crate::ui::render::{self, Frame};
 
 pub struct App {
@@ -23,10 +25,24 @@ pub struct App {
     height: u16,
     raw: bool,
     matches: Vec<usize>,
+    query: Option<Query>,
+    input: Option<SearchInput>,
     message: String,
     pending: Option<char>,
     scrolloff: usize,
     quit: bool,
+}
+
+/// A submitted search: the compiled pattern and the direction `n` repeats in.
+struct Query {
+    re: Regex,
+    forward: bool,
+}
+
+/// An in-progress search entry at the status line.
+struct SearchInput {
+    forward: bool,
+    buffer: String,
 }
 
 impl App {
@@ -41,6 +57,8 @@ impl App {
             height,
             raw: false,
             matches: Vec::new(),
+            query: None,
+            input: None,
             message: String::new(),
             pending: None,
             scrolloff: 3,
@@ -109,7 +127,9 @@ impl App {
         let pos = self.pos_of(self.focus_row) + 1;
         let total = self.visible.len();
         let raw = if self.raw { "  RAW" } else { "" };
-        format!("vless  {fmt}  {pos}/{total}{raw}  —  q quit  hjkl move  space fold  m raw  ? help")
+        format!(
+            "vless  {fmt}  {pos}/{total}{raw}  —  q quit  hjkl move  space fold  / search  m raw  F1 help"
+        )
     }
 
     // --- collapse-aware bookkeeping ------------------------------------------
@@ -173,6 +193,10 @@ impl App {
     // --- input ---------------------------------------------------------------
 
     fn on_key(&mut self, key: KeyEvent) {
+        if self.input.is_some() {
+            self.input_key(key);
+            return;
+        }
         self.message.clear();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let pending = self.pending.take();
@@ -186,8 +210,24 @@ impl App {
             (_, KeyCode::Char('g')) => self.pending = Some('g'),
             (_, KeyCode::Char('z')) => self.pending = Some('z'),
 
-            (_, KeyCode::Char('q')) | (_, KeyCode::Esc) => self.quit = true,
+            (_, KeyCode::Char('q')) => self.quit = true,
             (_, KeyCode::Char('c')) if ctrl => self.quit = true,
+            // Esc clears an active search before it quits.
+            (_, KeyCode::Esc) => {
+                if self.query.is_some() || !self.matches.is_empty() {
+                    self.query = None;
+                    self.matches.clear();
+                } else {
+                    self.quit = true;
+                }
+            }
+
+            (_, KeyCode::Char('/')) => self.start_input(true),
+            (_, KeyCode::Char('?')) => self.start_input(false),
+            (_, KeyCode::Char('n')) if !ctrl => self.repeat_search(true),
+            (_, KeyCode::Char('N')) => self.repeat_search(false),
+            (_, KeyCode::Char('*')) => self.search_focused_name(true),
+            (_, KeyCode::Char('#')) => self.search_focused_name(false),
 
             (_, KeyCode::Char('j')) | (_, KeyCode::Down) => self.move_focus_down(1),
             (_, KeyCode::Char('n')) if ctrl => self.move_focus_down(1),
@@ -217,10 +257,140 @@ impl App {
 
             (_, KeyCode::Char('m')) => {
                 self.raw = !self.raw;
+                self.recompute_matches();
             }
 
             _ => {}
         }
+    }
+
+    // --- search --------------------------------------------------------------
+
+    fn start_input(&mut self, forward: bool) {
+        self.input = Some(SearchInput {
+            forward,
+            buffer: String::new(),
+        });
+        self.refresh_prompt();
+    }
+
+    fn refresh_prompt(&mut self) {
+        if let Some(input) = &self.input {
+            let sigil = if input.forward { '/' } else { '?' };
+            self.message = format!("{sigil}{}", input.buffer);
+        }
+    }
+
+    fn input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.input = None;
+                self.message.clear();
+            }
+            KeyCode::Enter => {
+                if let Some(input) = self.input.take() {
+                    self.run_search(&input.buffer, input.forward);
+                }
+            }
+            KeyCode::Backspace => {
+                let empty = match self.input.as_mut() {
+                    Some(input) => {
+                        input.buffer.pop();
+                        input.buffer.is_empty()
+                    }
+                    None => true,
+                };
+                if empty {
+                    self.input = None;
+                    self.message.clear();
+                } else {
+                    self.refresh_prompt();
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(input) = self.input.as_mut() {
+                    input.buffer.push(c);
+                }
+                self.refresh_prompt();
+            }
+            _ => {}
+        }
+    }
+
+    fn run_search(&mut self, pattern: &str, forward: bool) {
+        if pattern.is_empty() {
+            return;
+        }
+        match search::compile(pattern) {
+            Ok(re) => {
+                self.matches = search::matching_rows(&self.flat, &re, self.raw);
+                if self.matches.is_empty() {
+                    self.query = None;
+                    self.message = format!("no match: {pattern}");
+                    return;
+                }
+                self.query = Some(Query { re, forward });
+                self.jump_match(forward);
+            }
+            Err(_) => self.message = format!("bad pattern: {pattern}"),
+        }
+    }
+
+    fn search_focused_name(&mut self, forward: bool) {
+        let pattern = regex::escape(&self.focused_name());
+        self.run_search(&pattern, forward);
+    }
+
+    fn focused_name(&self) -> String {
+        use crate::model::Content;
+        match &self.flat.rows[self.focus_row].content {
+            Content::Component { name } | Content::Param { name, .. } => name.clone(),
+            Content::Property { line } => line.name.clone(),
+        }
+    }
+
+    fn repeat_search(&mut self, same_direction: bool) {
+        match &self.query {
+            Some(q) => {
+                let dir = if same_direction {
+                    q.forward
+                } else {
+                    !q.forward
+                };
+                self.jump_match(dir);
+            }
+            None => self.message = "no active search".to_string(),
+        }
+    }
+
+    /// Recompute the match set against the current display mode (the rendered
+    /// text differs between enriched and raw views).
+    fn recompute_matches(&mut self) {
+        if let Some(q) = &self.query {
+            self.matches = search::matching_rows(&self.flat, &q.re, self.raw);
+        }
+    }
+
+    fn jump_match(&mut self, forward: bool) {
+        let Some(target) = search::next_match(&self.matches, self.focus_row, forward) else {
+            return;
+        };
+        self.reveal(target);
+        self.focus_row = target;
+        self.ensure_visible();
+        let ordinal = self.matches.iter().position(|&m| m == target).unwrap() + 1;
+        self.message = format!("match {ordinal}/{}", self.matches.len());
+    }
+
+    /// Expand every ancestor of `idx` so a matched row buried in a collapsed
+    /// section becomes visible.
+    fn reveal(&mut self, idx: usize) {
+        let mut cur = self.flat.rows[idx].parent;
+        while let Some(p) = cur {
+            self.flat.rows[p].collapsed = false;
+            cur = self.flat.rows[p].parent;
+        }
+        self.recompute_visible();
     }
 
     // --- movement ------------------------------------------------------------
@@ -395,6 +565,33 @@ mod tests {
         press(&mut app, 'l'); // expand again
         assert!(!app.flat.rows[app.focus_row].collapsed);
         assert_eq!(app.visible.len(), all);
+    }
+
+    #[test]
+    fn search_reveals_and_focuses_a_hidden_match() {
+        let mut app = app_from(ICS, 40);
+        // Deep-collapse everything: only VCALENDAR remains visible.
+        app.set_collapsed(true, true);
+        assert_eq!(app.visible.len(), 1);
+        app.run_search("Lunch", true);
+        // The match is revealed, focused, and on screen.
+        assert_eq!(focus_label(&app), "SUMMARY");
+        assert!(app.visible.binary_search(&app.focus_row).is_ok());
+        assert_eq!(app.matches.len(), 1);
+    }
+
+    #[test]
+    fn n_and_shift_n_cycle_matches() {
+        let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:meet a\nEND:VEVENT\nBEGIN:VEVENT\nSUMMARY:meet b\nEND:VEVENT\nEND:VCALENDAR\n";
+        let mut app = app_from(input, 40);
+        app.run_search("meet", true);
+        assert_eq!(app.matches.len(), 2);
+        let first = app.focus_row;
+        press(&mut app, 'n');
+        let second = app.focus_row;
+        assert_ne!(first, second);
+        press(&mut app, 'N');
+        assert_eq!(app.focus_row, first);
     }
 
     #[test]

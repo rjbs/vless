@@ -1,6 +1,7 @@
 mod app;
 mod model;
 mod parse;
+mod search;
 mod ui;
 
 use std::fs;
