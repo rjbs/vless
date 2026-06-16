@@ -50,12 +50,31 @@ pub fn row_spans(flat: &Flat, idx: usize, raw: bool) -> Vec<Span> {
             }
         }
 
+        Content::Group { label } => {
+            // Bracketed and dim, with no `: value` — the cues that separate a
+            // group box from a component (bare, bold) and a property (has a
+            // value). The label itself is an arbitrary vCard token.
+            spans.push(Span::new(format!("[{label}]"), theme::GROUP));
+            if row.collapsed {
+                let n = direct_child_count(flat, idx);
+                spans.push(Span::new(format!("  ({n})"), theme::PARAM_NAME));
+            }
+        }
+
         Content::Property { line } => {
             if raw {
                 spans.push(Span::new(line.raw.clone(), theme::VALUE));
             } else {
                 let color = theme::category(&line.name).color();
-                if let Some(group) = &line.group {
+                // Inside a group box the label is shown on the box header, so
+                // suppress the now-redundant `group.` prefix here.
+                let in_group = matches!(
+                    row.parent.map(|p| &flat.rows[p].content),
+                    Some(Content::Group { .. })
+                );
+                if let Some(group) = &line.group
+                    && !in_group
+                {
                     spans.push(Span::new(format!("{group}."), theme::PARAM_NAME));
                 }
                 spans.push(Span::new(line.name.clone(), Style::fg(color)));
@@ -115,7 +134,7 @@ mod tests {
     use crate::{model, parse};
 
     fn text_of(input: &str, name: &str, raw: bool) -> String {
-        let flat = model::flatten(&parse::parse(input));
+        let flat = model::flatten(&parse::parse(input), false);
         let idx = find(&flat, name);
         row_text(&flat, idx, raw)
     }
@@ -142,7 +161,7 @@ mod tests {
     #[test]
     fn params_move_between_inline_and_children_with_collapse() {
         let input = "BEGIN:VCARD\nEMAIL;TYPE=work:a@x\nEND:VCARD\n";
-        let mut flat = model::flatten(&parse::parse(input));
+        let mut flat = model::flatten(&parse::parse(input), false);
         let idx = find(&flat, "EMAIL");
         // Expanded: params show as child rows, so the line omits them.
         assert_eq!(row_text(&flat, idx, false), "EMAIL: a@x");

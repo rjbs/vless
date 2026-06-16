@@ -78,6 +78,7 @@ pub fn category(name: &str) -> Category {
 }
 
 pub const COMPONENT: Style = Style::fg(Color::Cyan).bold();
+pub const GROUP: Style = Style::fg(Color::Grey);
 pub const PARAM_NAME: Style = Style::fg(Color::DarkGrey);
 pub const PARAM_VALUE: Style = Style::fg(Color::Grey);
 pub const VALUE: Style = Style::PLAIN;

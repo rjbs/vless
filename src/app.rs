@@ -10,12 +10,14 @@ use std::io::{self, Write};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use regex::Regex;
 
-use crate::model::Flat;
-use crate::parse::Format;
+use crate::model::{Flat, flatten};
+use crate::parse::{Document, Format};
 use crate::search;
 use crate::ui::render::{self, Frame};
 
 pub struct App {
+    doc: Document,
+    grouped: bool,
     flat: Flat,
     format: Format,
     visible: Vec<usize>,
@@ -47,8 +49,13 @@ struct SearchInput {
 }
 
 impl App {
-    pub fn new(flat: Flat, format: Format, width: u16, height: u16) -> App {
+    pub fn new(doc: Document, width: u16, height: u16) -> App {
+        let format = doc.format;
+        let grouped = true;
+        let flat = flatten(&doc, grouped);
         let mut app = App {
+            doc,
+            grouped,
             flat,
             format,
             visible: Vec::new(),
@@ -217,6 +224,7 @@ impl App {
             (Some('z'), KeyCode::Char('z')) => self.reposition(Reposition::Center),
             (Some('z'), KeyCode::Char('b')) => self.reposition(Reposition::Bottom),
 
+            (_, KeyCode::Char('g')) if ctrl => self.toggle_grouped(),
             (_, KeyCode::Char('g')) => self.pending = Some('g'),
             (_, KeyCode::Char('z')) => self.pending = Some('z'),
 
@@ -274,6 +282,34 @@ impl App {
 
             _ => {}
         }
+    }
+
+    // --- grouping ------------------------------------------------------------
+
+    /// Toggle vCard property grouping. This restructures the tree, so we rebuild
+    /// the flat model, keep focus on the same property where possible (matching
+    /// by content), and reset folds to expanded.
+    fn toggle_grouped(&mut self) {
+        self.grouped = !self.grouped;
+        let anchor = self
+            .flat
+            .rows
+            .get(self.focus_row)
+            .map(|r| r.content.clone());
+        self.flat = flatten(&self.doc, self.grouped);
+        self.focus_row = anchor
+            .and_then(|c| self.flat.rows.iter().position(|r| r.content == c))
+            .unwrap_or(0);
+        self.top_row = 0;
+        if let Some(q) = &self.query {
+            self.matches = search::matching_rows(&self.flat, &q.re, self.raw);
+        }
+        self.recompute_visible();
+        self.message = if self.grouped {
+            "grouped".to_string()
+        } else {
+            "ungrouped".to_string()
+        };
     }
 
     // --- search --------------------------------------------------------------
@@ -356,7 +392,9 @@ impl App {
     fn focused_name(&self) -> String {
         use crate::model::Content;
         match &self.flat.rows[self.focus_row].content {
-            Content::Component { name } | Content::Param { name, .. } => name.clone(),
+            Content::Component { name }
+            | Content::Group { label: name }
+            | Content::Param { name, .. } => name.clone(),
             Content::Property { line } => line.name.clone(),
         }
     }
@@ -520,12 +558,11 @@ enum Reposition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{self, Content};
+    use crate::model::Content;
     use crate::parse;
 
     fn app_from(input: &str, height: u16) -> App {
-        let doc = parse::parse(input);
-        App::new(model::flatten(&doc), doc.format, 80, height)
+        App::new(parse::parse(input), 80, height)
     }
 
     fn press(app: &mut App, c: char) {
@@ -535,6 +572,7 @@ mod tests {
     fn focus_label(app: &App) -> String {
         match &app.flat.rows[app.focus_row].content {
             Content::Component { name } => name.clone(),
+            Content::Group { label } => format!("[{label}]"),
             Content::Property { line } => line.name.clone(),
             Content::Param { name, .. } => format!("@{name}"),
         }

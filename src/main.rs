@@ -49,7 +49,9 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> io::Result<()> {
     let input = read_input(&cli.files)?;
     let doc = parse::parse(&input);
-    let flat = model::flatten(&doc);
+    // The plain dump stays faithful to file order (ungrouped); the interactive
+    // view groups by default.
+    let flat = model::flatten(&doc, false);
 
     if flat.is_empty() {
         return Err(io::Error::other("no vCard or iCalendar data found"));
@@ -62,7 +64,7 @@ fn run(cli: Cli) -> io::Result<()> {
 
     let _guard = TerminalGuard::enter()?;
     let (width, height) = size()?;
-    let mut app = App::new(flat, doc.format, width, height);
+    let mut app = App::new(doc, width, height);
     app.set_raw(cli.raw);
     app.run(&mut io::stdout())
 }

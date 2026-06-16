@@ -15,9 +15,21 @@ use crate::parse::{ContentLine, Document, Node};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
-    Component { name: String },
-    Property { line: ContentLine },
-    Param { name: String, values: Vec<String> },
+    Component {
+        name: String,
+    },
+    /// A synthetic box gathering the properties that share a vCard group label
+    /// (e.g. `item3`). Only produced when grouping is enabled.
+    Group {
+        label: String,
+    },
+    Property {
+        line: ContentLine,
+    },
+    Param {
+        name: String,
+        values: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,39 +60,74 @@ struct DisplayNode {
     children: Vec<DisplayNode>,
 }
 
-pub fn flatten(doc: &Document) -> Flat {
-    let display = nodes_to_display(&doc.roots);
+pub fn flatten(doc: &Document, grouped: bool) -> Flat {
+    let display = nodes_to_display(&doc.roots, grouped);
     let mut rows = Vec::new();
     flatten_level(&display, None, 0, &mut rows);
     Flat { rows }
 }
 
-fn nodes_to_display(nodes: &[Node]) -> Vec<DisplayNode> {
-    nodes
-        .iter()
-        .map(|node| match node {
-            Node::Component(c) => DisplayNode {
+/// Convert one level of the document into display nodes. When `grouped`, every
+/// property carrying a vCard group label is gathered into a `Group` box anchored
+/// where that label first appears; ungrouped properties stay in place. Members
+/// need not be sequential in the file.
+fn nodes_to_display(nodes: &[Node], grouped: bool) -> Vec<DisplayNode> {
+    let mut out = Vec::new();
+    let mut boxed: Vec<&str> = Vec::new();
+
+    for node in nodes {
+        match node {
+            Node::Component(c) => out.push(DisplayNode {
                 content: Content::Component {
                     name: c.name.clone(),
                 },
-                children: nodes_to_display(&c.children),
-            },
-            Node::Property(p) => DisplayNode {
-                content: Content::Property { line: p.clone() },
-                children: p
-                    .params
-                    .iter()
-                    .map(|param| DisplayNode {
-                        content: Content::Param {
-                            name: param.name.clone(),
-                            values: param.values.clone(),
+                children: nodes_to_display(&c.children, grouped),
+            }),
+            Node::Property(p) => match p.group.as_deref() {
+                Some(label) if grouped => {
+                    if boxed.contains(&label) {
+                        continue; // collected when the label was first seen
+                    }
+                    boxed.push(label);
+                    let members = nodes
+                        .iter()
+                        .filter_map(|n| match n {
+                            Node::Property(q) if q.group.as_deref() == Some(label) => {
+                                Some(property_node(q))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    out.push(DisplayNode {
+                        content: Content::Group {
+                            label: label.to_string(),
                         },
-                        children: Vec::new(),
-                    })
-                    .collect(),
+                        children: members,
+                    });
+                }
+                _ => out.push(property_node(p)),
             },
-        })
-        .collect()
+        }
+    }
+
+    out
+}
+
+fn property_node(p: &ContentLine) -> DisplayNode {
+    DisplayNode {
+        content: Content::Property { line: p.clone() },
+        children: p
+            .params
+            .iter()
+            .map(|param| DisplayNode {
+                content: Content::Param {
+                    name: param.name.clone(),
+                    values: param.values.clone(),
+                },
+                children: Vec::new(),
+            })
+            .collect(),
+    }
 }
 
 fn flatten_level(nodes: &[DisplayNode], parent: Option<usize>, depth: usize, rows: &mut Vec<Row>) {
@@ -198,6 +245,7 @@ mod tests {
     fn label(row: &Row) -> String {
         match &row.content {
             Content::Component { name } => name.clone(),
+            Content::Group { label } => format!("[{label}]"),
             Content::Property { line } => line.name.clone(),
             Content::Param { name, .. } => format!("@{name}"),
         }
@@ -219,7 +267,7 @@ mod tests {
 
     #[test]
     fn fully_expanded_outline() {
-        let flat = flatten(&parse::parse(SAMPLE));
+        let flat = flatten(&parse::parse(SAMPLE), false);
         assert_eq!(
             visible_outline(&flat),
             &[
@@ -235,7 +283,7 @@ mod tests {
 
     #[test]
     fn links_point_where_expected() {
-        let flat = flatten(&parse::parse(SAMPLE));
+        let flat = flatten(&parse::parse(SAMPLE), false);
         let summary = flat
             .rows
             .iter()
@@ -254,7 +302,7 @@ mod tests {
 
     #[test]
     fn collapsing_a_component_hides_its_subtree() {
-        let flat = &mut flatten(&parse::parse(SAMPLE));
+        let flat = &mut flatten(&parse::parse(SAMPLE), false);
         let vevent = 1;
         assert_eq!(label(&flat.rows[vevent]), "VEVENT");
         flat.rows[vevent].collapsed = true;
@@ -267,7 +315,7 @@ mod tests {
         // after ATTENDEE collapses and gives us a row to step back from.
         let input =
             "BEGIN:VEVENT\nATTENDEE;CN=Ada;ROLE=REQ:mailto:a@x\nDESCRIPTION:hi\nEND:VEVENT\n";
-        let flat = &mut flatten(&parse::parse(input));
+        let flat = &mut flatten(&parse::parse(input), false);
         let attendee = flat
             .rows
             .iter()
@@ -287,9 +335,55 @@ mod tests {
         assert_eq!(flat.prev_visible(description), Some(attendee));
     }
 
+    // A card whose `item3` group is split non-sequentially (mirrors real Apple
+    // exports), plus ungrouped properties interleaved.
+    const GROUPED: &str = "BEGIN:VCARD\nitem3.X-ABLABEL:US\nitem4.X-ABLABEL:PO Box\nitem3.TEL:+1\nEMAIL:rjbs@x\nURL:rjbs.org\nitem4.ADR:;;PO Box\nEND:VCARD\n";
+
+    #[test]
+    fn grouping_boxes_members_anchored_at_first_appearance() {
+        let flat = flatten(&parse::parse(GROUPED), true);
+        assert_eq!(
+            visible_outline(&flat),
+            &[
+                "VCARD",
+                "  [item3]",
+                "    X-ABLABEL",
+                "    TEL", // pulled up from after EMAIL/URL into its box
+                "  [item4]",
+                "    X-ABLABEL",
+                "    ADR",
+                "  EMAIL", // ungrouped, stays in place
+                "  URL",
+            ]
+        );
+    }
+
+    #[test]
+    fn grouping_off_keeps_file_order_and_no_boxes() {
+        let flat = flatten(&parse::parse(GROUPED), false);
+        assert_eq!(
+            visible_outline(&flat),
+            &[
+                "VCARD",
+                "  X-ABLABEL",
+                "  X-ABLABEL",
+                "  TEL",
+                "  EMAIL",
+                "  URL",
+                "  ADR",
+            ]
+        );
+        assert!(
+            !flat
+                .rows
+                .iter()
+                .any(|r| matches!(r.content, Content::Group { .. }))
+        );
+    }
+
     #[test]
     fn deep_collapse_sets_whole_subtree() {
-        let flat = &mut flatten(&parse::parse(SAMPLE));
+        let flat = &mut flatten(&parse::parse(SAMPLE), false);
         flat.set_collapsed_deep(0, true);
         assert!(
             flat.rows

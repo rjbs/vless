@@ -109,6 +109,7 @@ const HELP: &[(&str, &str)] = &[
     ("n / N", "next / previous match"),
     ("* / #", "search the focused name forward / backward"),
     ("m", "toggle raw (verbatim) view"),
+    ("ctrl-g", "toggle vCard group boxing"),
     ("F1", "this help"),
     ("q", "quit"),
 ];
